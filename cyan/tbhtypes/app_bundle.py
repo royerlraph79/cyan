@@ -1,5 +1,7 @@
 import os
 import shutil
+import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from glob import glob
 from uuid import uuid4
 from typing import Optional, Literal
@@ -7,214 +9,372 @@ from typing import Optional, Literal
 from .executable import Executable
 from .main_executable import MainExecutable
 from .plist import Plist
+from cyan.colors import OK, INFO, WARN, BULLET, val
+
 
 class AppBundle:
-  def __init__(self, path: str):
-    self.path = path
-    self.plist = Plist(f"{path}/Info.plist", path)
+    def __init__(self, path: str):
+        """Initialize the AppBundle from the given app path."""
+        self.path = path
+        self.plist = Plist(os.path.join(path, "Info.plist"), path)
+        self.executable = MainExecutable(
+            os.path.join(path, self.plist["CFBundleExecutable"]),
+            path
+        )
+        self.cached_executables: list[str] | None = None
 
-    self.executable = MainExecutable(
-      f"{path}/{self.plist['CFBundleExecutable']}",
-      path
-    )
+    # ─── Internal Helpers ─────────────────────────────────────────
 
-    self.cached_executables: Optional[list[str]] = None
+    def _invalidate_cache(self) -> None:
+        """Invalidate the executable discovery cache."""
+        self.cached_executables = None
 
-  def remove(self, *names: str) -> bool:
-    existed = False
+    def _remove_empty_top_level_dirs(self) -> None:
+        """Remove empty top-level folders from the app bundle."""
+        try:
+            for entry in os.scandir(self.path):
+                if entry.is_dir(follow_symlinks=False):
+                    try:
+                        with os.scandir(entry.path) as it:
+                            if next(it, None) is None:
+                                shutil.rmtree(entry.path)
+                                print(f"{OK} Removed empty folder → {val(entry.name)}")
+                    except FileNotFoundError:
+                        pass
+        except FileNotFoundError:
+            pass
 
-    for name in names:
-      if self.path in name:  # i do this in `remove_encrypted_extensions()`
-        path = name
-      else:
-        path = f"{self.path}/{name}"
+    # ─── Removal Operations ──────────────────────────────────────
 
-      if not os.path.exists(path):
-        continue
+    def remove(self, *names: str) -> bool:
+        """Remove files or directories relative to the app path."""
+        existed = False
 
-      try:
-        shutil.rmtree(path)
-      except NotADirectoryError:
-        os.remove(path)
+        for name in names:
+            path = name if os.path.isabs(name) else os.path.join(self.path, name)
+            if not os.path.exists(path):
+                continue
 
-      existed = True
+            try:
+                shutil.rmtree(path)
+            except NotADirectoryError:
+                os.remove(path)
 
-    return existed
+            existed = True
 
-  def remove_watch_apps(self) -> None:
-    if self.remove("Watch", "WatchKit", "com.apple.WatchPlaceholder"):
-      print("[*] removed watch app")
-    else:
-      print("[?] watch app not present")
+        if existed:
+            self._invalidate_cache()
 
-  def get_executables(self) -> list[str]:
-    return sum((
-        glob(f"{self.path}/**/*.dylib", recursive=True),
-        glob(f"{self.path}/**/*.appex", recursive=True),
-        glob(f"{self.path}/**/*.framework", recursive=True)
-    ), [])  # type: ignore
+        return existed
 
-  def get_all_appex(self) -> list[str]:
-    return glob(f"{self.path}/Extensions/*.appex") + glob(f"{self.path}/PlugIns/*.appex")
+    def remove_watch_apps(self) -> None:
+        """Remove watchOS-related content from the app bundle."""
+        candidates = [
+            "Watch",
+            "WatchKit",
+            "com.apple.WatchPlaceholder",
+            "Settings-Watch.bundle",
+        ]
 
-  def mass_operate(self, op: str, func: Literal["fakesign", "thin"]) -> None:
-    # this works since we call this after injecting
-    if self.cached_executables is None:
-      self.cached_executables = self.get_executables()
+        present = [name for name in candidates if os.path.exists(os.path.join(self.path, name))]
 
-    if getattr(self.executable, func)():
-      count = 1
-    else:
-      count = 0
+        if not present:
+            print(f"{INFO} No Watch app present")
+            return
 
-    for ts in self.cached_executables:
-      if ts.endswith(".dylib"):
-        call = getattr(Executable(ts), func)()
-      else:
-        pl = Plist(f"{ts}/Info.plist")
-        call = getattr(Executable(f"{ts}/{pl['CFBundleExecutable']}"), func)()
+        if self.remove(*present):
+            self._remove_empty_top_level_dirs()
 
-      if call:
-        count += 1
+        primary = {"Watch", "WatchKit", "com.apple.WatchPlaceholder"}
+        removed_primary = [n for n in present if n in primary]
 
-    print(f"[*] {op} \033[96m{count}\033[0m item(s)")
+        if removed_primary:
+            if len(removed_primary) > 1:
+                print(f"{OK} Removed Watch app and related data:")
+            else:
+                print(f"{OK} Removed Watch app → {val(removed_primary[0])}")
+        else:
+            print(f"{OK} Removed Watch-related leftovers:")
 
-  def fakesign_all(self) -> None:
-    self.mass_operate("fakesigned", "fakesign")
+        for name in present:
+            print(f"    {BULLET} {val(name)}")
 
-  def thin_all(self) -> None:
-    self.mass_operate("thinned", "thin")
+    # ─── Executable Discovery ─────────────────────────────────────
 
-  def remove_all_extensions(self) -> None:
-    if self.remove("Extensions", "PlugIns"):
-      print("[*] removed app extensions")
-    else:
-      print("[?] no app extensions")
+    def get_executables(self) -> list[str]:
+        """Find all embedded dylibs, frameworks, and appex bundles."""
+        extensions = ("*.dylib", "*.appex", "*.framework")
+        return [
+            path
+            for ext in extensions
+            for path in glob(os.path.join(self.path, f"**/{ext}"), recursive=True)
+        ]
 
-  def remove_encrypted_extensions(self) -> None:
-    removed: list[str] = []
+    def get_all_appex(self) -> list[str]:
+        """Get a list of extension bundles (appex)."""
+        return (
+            glob(os.path.join(self.path, "Extensions", "*.appex")) +
+            glob(os.path.join(self.path, "PlugIns", "*.appex"))
+        )
 
-    # a singular * is used to not detect watch apps
-    for plugin in glob(f"{self.path}/*/*.appex"):
-      bundle = AppBundle(plugin)
-      if bundle.executable.is_encrypted():
-        self.remove(plugin)
-        removed.append(bundle.executable.bn)
+    # ─── Mass Operations ─────────────────────────────────────────
 
-    if len(removed) == 0:
-      print("[?] no encrypted plugins")
-    else:
-      print("[*] removed encrypted plugins:", ", ".join(removed))
+    def _operation_workers(self, count: int) -> int:
+        """Keep subprocess fan-out bounded for laptop CPUs."""
+        if count < 2:
+            return 1
 
-  def change_icon(self, path: str, tmpdir: str) -> None:
-    try:
-      from PIL import Image  # type: ignore
-    except Exception:
-      return print("[?] pillow is not installed, -k is not available")
+        return min(count, os.cpu_count() or 1, 8)
 
-    tmpath = f"{tmpdir}/icon.png"
-    if not path.endswith(".png"):
-      with Image.open(path) as img:
-        img.save(tmpath, "PNG")
-    else:
-      shutil.copyfile(path, tmpath)
+    def _operate_binary(
+        self,
+        target: Optional[str],
+        method: Literal["fakesign", "thin"],
+    ) -> tuple[str, bool]:
+        if target is None:
+            exe = self.executable
+        elif target.endswith(".dylib"):
+            exe = Executable(target)
+        else:
+            pl = Plist(os.path.join(target, "Info.plist"))
+            exe = Executable(os.path.join(target, pl["CFBundleExecutable"]))
 
-    uid = f"cyan_{uuid4().hex[:7]}a"  # can't have it end with a num
-    i60 = f"{uid}60x60"
-    i76 = f"{uid}76x76"
+        return exe.bn, getattr(exe, method)()
 
-    with Image.open(tmpath) as img:
-      img.resize((120, 120)).save(f"{self.path}/{i60}@2x.png", "PNG")
-      img.resize((152, 152)).save(f"{self.path}/{i76}@2x~ipad.png", "PNG")
+    def _print_thinned_items(self, items: list[str]) -> None:
+        noun = "item" if len(items) == 1 else "items"
 
-    if "CFBundleIcons" not in self.plist:
-      self.plist["CFBundleIcons"] = {}
-    if "CFBundleIcons~ipad" not in self.plist:
-      self.plist["CFBundleIcons~ipad"] = {}
+        if len(items) == 1:
+            print(f"{OK} Thinned 1 {noun} → {val(items[0])}")
+            return
 
-    self.plist["CFBundleIcons"] = self.plist["CFBundleIcons"] | {
-      "CFBundlePrimaryIcon": {
-        "CFBundleIconFiles": [i60],
-        "CFBundleIconName": uid
-      }
-    }
-    self.plist["CFBundleIcons~ipad"] = self.plist["CFBundleIcons~ipad"] | {
-      "CFBundlePrimaryIcon": {
-        "CFBundleIconFiles": [i60, i76],
-        "CFBundleIconName": uid
-      }
-    }
+        print(f"{OK} Thinned {val(len(items))} {noun}:")
+        for item in items:
+            print(f"    {BULLET} {val(item)}")
 
-    self.plist.save()
-    print("[*] updated app icon")
+    def mass_operate(self, verb: str, method: Literal["fakesign", "thin"]) -> None:
+        """Apply a binary operation (fakesign/thin) to all executables."""
+        if self.cached_executables is None:
+            self.cached_executables = self.get_executables()
 
-  def _inject_into_extension(
-    self,
-    appex_path: str,
-    tweaks: dict[str, str],
-    inject_to_path: bool
-  ) -> None:
-    appex_name = os.path.basename(appex_path)
+        targets: list[Optional[str]] = [None, *self.cached_executables]
+        with ThreadPoolExecutor(max_workers=self._operation_workers(len(targets))) as executor:
+            results = list(executor.map(lambda target: self._operate_binary(target, method), targets))
 
-    try:
-      ext_bundle = AppBundle(appex_path)
-    except Exception:
-      print(f"[?] skipping {appex_name}: couldn't read Info.plist")
-      return
+        operated = [name for name, changed in results if changed]
+        count = len(operated)
+        noun = "item" if count == 1 else "items"
 
-    if ext_bundle.executable.is_encrypted():
-      print(f"[?] skipping {appex_name}: encrypted")
-      return
+        if method == "thin" and operated:
+            self._print_thinned_items(operated)
+            return
 
-    # Inject only dylibs (not frameworks, debs, or appex)
-    dylibs_to_inject = {k: v for k, v in tweaks.items() if k.endswith(".dylib")}
+        print(f"{OK} {verb.capitalize()} {val(count)} {noun}")
 
-    if not dylibs_to_inject:
-      return
+    def fakesign_all(self) -> None:
+        """Fakesign all binaries in the app."""
+        self.mass_operate("fakesigned", "fakesign")
 
-    # Save entitlements, remove signature, inject, then re-sign (same as main binary)
-    ent_path = f"{appex_path}/cyan.entitlements"
-    has_entitlements = ext_bundle.executable.write_entitlements(ent_path)
-    ext_bundle.executable.remove_signature()
+    def thin_all(self) -> None:
+        """Thin all binaries in the app to arm64."""
+        self.mass_operate("thinned", "thin")
 
-    # Inject load commands
-    for dylib_name in dylibs_to_inject:
-      if inject_to_path:
-        # With -p: dylib is at app root (App.app/dylib.dylib)
-        # Extension is at App.app/PlugIns/X.appex/ or App.app/Extensions/X.appex/
-        # So we need to go up 2 levels: ../../dylib.dylib
-        ext_bundle.executable.inj_func(f"@executable_path/../../{dylib_name}")
-      else:
-        # Without -p: dylib is in Frameworks/, use @rpath
-        ext_bundle.executable.inj_func(f"@rpath/{dylib_name}")
+    # ─── Extension Removal ───────────────────────────────────────
 
-    if ext_bundle.executable.inj is not None:
-      ext_bundle.executable.inj.write(ext_bundle.executable.path)
+    def remove_all_extensions(self) -> None:
+        """Remove all app extensions."""
+        if self.remove("Extensions", "PlugIns"):
+            print(f"{OK} Removed app extensions")
+            self._remove_empty_top_level_dirs()
+        else:
+            print(f"{INFO} No app extensions")
 
-    if has_entitlements:
-      ext_bundle.executable.sign_with_entitlements(ent_path)
+    def remove_encrypted_extensions(self) -> None:
+        """Remove only encrypted app extensions."""
+        removed: list[str] = []
 
-    print(f"[*] injected into extension: {appex_name}")
+        for plugin in glob(os.path.join(self.path, "*", "*.appex")):
+            try:
+                bundle = AppBundle(plugin)
+            except Exception:
+                continue
 
-  def inject_all_extensions(
-    self,
-    tweaks: dict[str, str],
-    tmpdir: str,
-    inject_to_path: bool,
-    inject_all: bool
-  ) -> None:
-    # First inject into main binary (existing behavior)
-    self.executable.inject(tweaks, tmpdir, inject_to_path)
+            if bundle.executable.is_encrypted():
+                self.remove(plugin)
+                removed.append(bundle.executable.bn)
 
-    if not inject_all:
-      return
+        if not removed:
+            print(f"{INFO} No encrypted plugins")
+        else:
+            noun = "plugin" if len(removed) == 1 else "plugins"
+            print(f"{OK} Removed encrypted {noun} → {val(', '.join(removed))}")
+            self._remove_empty_top_level_dirs()
 
-    # Then inject into all extensions
-    appex_list = self.get_all_appex()
-    if not appex_list:
-      print("[?] no app extensions found for -a")
-      return
+    # ─── Icon Handling ───────────────────────────────────────────
 
-    for appex_path in appex_list:
-      self._inject_into_extension(appex_path, tweaks, inject_to_path)
+    def change_icon(self, path: str, tmpdir: str) -> None:
+        """Replace the app icon with a new one."""
+        try:
+            from PIL import Image  # type: ignore
+        except Exception:
+            print(f"{WARN} Pillow not installed → skipping {val('-k')}")
+            return
 
+        tmp_icon = os.path.join(tmpdir, "icon.png")
+
+        if not path.endswith(".png"):
+            with Image.open(path) as img:
+                img.save(tmp_icon, "PNG")
+        else:
+            shutil.copyfile(path, tmp_icon)
+
+        uid = f"cyan_{uuid4().hex[:7]}a"
+        i60 = f"{uid}60x60"
+        i76 = f"{uid}76x76"
+
+        with Image.open(tmp_icon) as img:
+            img.resize((120, 120)).save(os.path.join(self.path, f"{i60}@2x.png"), "PNG")
+            img.resize((152, 152)).save(os.path.join(self.path, f"{i76}@2x~ipad.png"), "PNG")
+
+        self.plist.setdefault("CFBundleIcons", {})
+        self.plist.setdefault("CFBundleIcons~ipad", {})
+
+        self.plist["CFBundleIcons"] |= {
+            "CFBundlePrimaryIcon": {
+                "CFBundleIconFiles": [i60],
+                "CFBundleIconName": uid,
+            }
+        }
+
+        self.plist["CFBundleIcons~ipad"] |= {
+            "CFBundlePrimaryIcon": {
+                "CFBundleIconFiles": [i60, i76],
+                "CFBundleIconName": uid,
+            }
+        }
+
+        self.plist.save()
+        print(f"{OK} Updated app icon")
+
+    # ─── Injection Logic ─────────────────────────────────────────
+
+    def _deployed_dylib_path(self, dylib_name: str, original_path: str, inject_to_path: bool) -> Optional[str]:
+        """Return the processed dylib copy placed by main-app injection."""
+        deployed_path = os.path.join(
+            self.path,
+            dylib_name if inject_to_path else os.path.join("Frameworks", dylib_name),
+        )
+
+        if os.path.isfile(deployed_path):
+            return deployed_path
+        if os.path.isfile(original_path):
+            return original_path
+        return None
+
+    def _copy_dylib_into_extension(
+        self,
+        appex_path: str,
+        dylib_name: str,
+        dylib_path: str,
+        inject_to_path: bool,
+    ) -> bool:
+        source = self._deployed_dylib_path(dylib_name, dylib_path, inject_to_path)
+        if source is None:
+            print(f"{WARN} Skipping {val(dylib_name)} for {val(os.path.basename(appex_path))} → missing dylib")
+            return False
+
+        frameworks_dir = os.path.join(appex_path, "Frameworks")
+        os.makedirs(frameworks_dir, exist_ok=True)
+
+        dest = os.path.join(frameworks_dir, dylib_name)
+        if os.path.exists(dest):
+            try:
+                os.remove(dest)
+            except IsADirectoryError:
+                shutil.rmtree(dest)
+
+        shutil.copy2(source, dest)
+        return True
+
+    def _inject_into_extension(
+        self,
+        appex_path: str,
+        tweaks: dict[str, str],
+        inject_to_path: bool,
+    ) -> None:
+        """Inject dylibs into a single extension, if not encrypted."""
+        appex_name = os.path.basename(appex_path)
+
+        try:
+            ext_bundle = AppBundle(appex_path)
+        except Exception:
+            print(f"{WARN} Skipping {val(appex_name)} → couldn't read Info.plist")
+            return
+
+        if ext_bundle.executable.is_encrypted():
+            print(f"{WARN} Skipping {val(appex_name)} → encrypted")
+            return
+
+        dylibs = {k: v for k, v in tweaks.items() if k.endswith(".dylib")}
+        if not dylibs:
+            print(f"{WARN} No dylibs to inject into → {val(appex_name)}")
+            return
+
+        # Stash the extension's entitlements before its signature is
+        # stripped, so they can be restored once the dylibs are linked. An
+        # appex that loses its app group stops talking to its host app.
+        handle, ent_path = tempfile.mkstemp(prefix="cyan-ent-", suffix=".plist")
+        os.close(handle)
+
+        try:
+            has_entitlements = ext_bundle.executable.write_entitlements(ent_path)
+            ext_bundle.executable.remove_signature()
+
+            injected = 0
+            for dylib_name in dylibs:
+                if not self._copy_dylib_into_extension(
+                    appex_path,
+                    dylib_name,
+                    dylibs[dylib_name],
+                    inject_to_path,
+                ):
+                    continue
+
+                ext_bundle.executable.inject_once(f"@executable_path/Frameworks/{dylib_name}")
+                injected += 1
+
+            if not injected:
+                print(f"{WARN} No dylibs injected into → {val(appex_name)}")
+                return
+
+            if ext_bundle.executable.inj is not None:
+                ext_bundle.executable.inj.write(ext_bundle.executable.path)
+
+            if has_entitlements and not ext_bundle.executable.sign_with_entitlements(ent_path):
+                print(f"{WARN} Couldn't restore entitlements for → {val(appex_name)}")
+
+        finally:
+            os.remove(ent_path)
+
+        print(f"{OK} Injected into extension → {val(appex_name)}")
+
+    def inject_all_extensions(
+        self,
+        tweaks: dict[str, str],
+        tmpdir: str,
+        inject_to_path: bool,
+        inject_all: bool,
+    ) -> None:
+        """Inject dylibs into the main binary and optionally into all extensions."""
+        self.executable.inject(tweaks, tmpdir, inject_to_path)
+
+        if not inject_all:
+            return
+
+        appex_list = self.get_all_appex()
+        if not appex_list:
+            print(f"{WARN} No app extensions found for {val('-a')}")
+            return
+
+        for appex_path in appex_list:
+            self._inject_into_extension(appex_path, tweaks, inject_to_path)

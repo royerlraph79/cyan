@@ -1,124 +1,64 @@
 #!/usr/bin/env python3
-# cyan, aka pyzule-rw; by zx, 2024
+# cyan — azule-inspired iOS app modification tool
 
-import sys
 import argparse
+import sys
+from . import cli_checks, logic  # assumes logic.py is in cyan/
 
 
-def main() -> None:
-  if sys.platform == "win32":
-    sys.exit("[!] windows is not supported")
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="cyan",
+        usage="cyan -i <input.app|ipa> [options]",
+        description="cyan — an azule-inspired tool for modifying iOS apps",
+        formatter_class=argparse.RawTextHelpFormatter,
+    )
 
-  parser = argparse.ArgumentParser(
-    description="cyan, an azule \"clone\" for modifying iOS apps"
-  )
+    # ─── Input / Output ───────────────────────────────────────────
+    io = parser.add_argument_group("Input / Output")
+    io.add_argument("-i", "--input", required=True, metavar="INPUT", help="App to modify (.app or .ipa)")
+    io.add_argument("-o", "--output", metavar="OUTPUT", help="Output IPA (defaults to overwriting input)")
+    io.add_argument("-z", "--cyan", nargs="+", metavar="FILE", help=".cyan configuration file(s)")
 
-  parser.add_argument(
-    "-i", "--input", metavar="input", required=True,
-    help="the app to be modified (.app/.ipa)"
-  )
-  parser.add_argument(
-    "-o", "--output", metavar="output",
-    help="if unspecified, overwrites input"
-  )
+    # ─── Injection & Modification ────────────────────────────────
+    inject = parser.add_argument_group("Injection & Modification")
+    inject.add_argument("-f", "--file", nargs="+", metavar="FILE", help="Tweaks or items to inject")
+    inject.add_argument("-n", "--name", metavar="NAME", help="Change app name")
+    inject.add_argument("-V", "--app-version", dest="version", metavar="VERSION", help="Change app version")
+    inject.add_argument("-b", "--bundle-id", metavar="BUNDLE_ID", help="Change bundle identifier")
+    inject.add_argument("-m", "--min-os", metavar="VERSION", help="Change minimum OS version")
+    inject.add_argument("-k", "--icon", metavar="ICON", help="Replace app icon")
+    inject.add_argument("-l", "--plist", metavar="PLIST", help="Merge Info.plist")
+    inject.add_argument("-x", "--entitlements", metavar="FILE", help="Replace main binary entitlements")
 
-  parser.add_argument(
-    "-z", "--cyan", metavar="cyan", nargs="+",
-    help="the .cyan file(s) to use"
-  )
-  parser.add_argument(
-    "-f", metavar="file", nargs="+",
-    help="a tweak to inject/item to be added to the bundle"
-  )
+    # ─── Feature Toggles ─────────────────────────────────────────
+    features = parser.add_argument_group("Feature Toggles")
+    features.add_argument("-r", "--enable-promotion", action="store_true", help="Enable ProMotion (120Hz)")
+    features.add_argument("-u", "--remove-supported-devices", action="store_true", help="Remove UISupportedDevices")
+    features.add_argument("-w", "--no-watch", action="store_true", help="Remove Watch apps")
+    features.add_argument("-d", "--enable-documents", action="store_true", help="Enable document support")
+    features.add_argument("-s", "--fakesign", action="store_true", help="Fakesign binaries (AppSync/TrollStore)")
+    features.add_argument("-q", "--thin", action="store_true", help="Thin binaries to arm64")
+    features.add_argument("-e", "--remove-extensions", action="store_true", help="Remove all app extensions")
+    features.add_argument("-g", "--remove-encrypted", action="store_true", help="Only remove encrypted extensions")
+    features.add_argument("-a", "--inject-all", action="store_true", help="Inject into all app extensions")
 
-  parser.add_argument(
-    "-n", metavar="name",
-    help="modify the app's name"
-  )
-  parser.add_argument(
-    "-v", metavar="version",
-    help="modify the app's version"
-  )
-  parser.add_argument(
-    "-b", metavar="bundle id",
-    help="modify the app's bundle id"
-  )
-  parser.add_argument(
-    "-m", metavar="minimum",
-    help="modify the app's minimum OS version"
-  )
-  parser.add_argument(
-    "-k", metavar="icon",
-    help="modify the app's icon"
-  )
-  parser.add_argument(
-    "-l", metavar="plist",
-    help="a plist to merge with the app's Info.plist"
-  )
-  parser.add_argument(
-    "-x", metavar="entitlements",
-    help="add or modify entitlements to the main binary"
-  )
+    # ─── Behavior ────────────────────────────────────────────────
+    behavior = parser.add_argument_group("Behavior")
+    behavior.add_argument("-p", "--inject-to-path", action="store_true", help="Inject into @executable_path instead of Frameworks")
+    behavior.add_argument("-c", "--compress", type=int, default=6, metavar="LEVEL", help="IPA compression level (0–9, default: 6)")
+    behavior.add_argument("--ignore-encrypted", action="store_true", help="Skip main binary encryption check")
+    behavior.add_argument("--overwrite", action="store_true", help="Overwrite output without confirmation")
 
-  parser.add_argument(
-    "-u", "--remove-supported-devices", action="store_true",
-    help="remove UISupportedDevices"
-  )
-  parser.add_argument(
-    "-w", "--no-watch", action="store_true",
-    help="remove all watch apps"
-  )
-  parser.add_argument(
-    "-d", "--enable-documents", action="store_true",
-    help="enable documents support"
-  )
-  parser.add_argument(
-    "-s", "--fakesign", action="store_true",
-    help="fakesign all binaries for use with appsync/trollstore"
-  )
-  parser.add_argument(
-    "-q", "--thin", action="store_true",
-    help="thin all binaries to arm64, may largely reduce size"
-  )
-  parser.add_argument(
-    "-e", "--remove-extensions", action="store_true",
-    help="remove all app extensions"
-  )
-  parser.add_argument(
-    "-g", "--remove-encrypted", action="store_true",
-    help="only remove encrypted app extensions"
-  )
-  parser.add_argument(
-    "-p", "--inject-to-path", action="store_true",
-    help="inject dylibs into @executable_path instead of @executable_path/Frameworks"
-  )
-  parser.add_argument(
-    "-a", "--inject-all", action="store_true",
-    help="inject dylibs into all app extensions (PlugIns and Extensions)"
-  )
+    # ─── Metadata ────────────────────────────────────────────────
+    parser.add_argument("--version", action="version", version="cyan v1.4.6")
 
-  parser.add_argument(
-    "-c", "--compress", metavar="level", type=int, default=6,
-    help="the compression level of the ipa (0-9, defaults to 6)",
-    action="store", choices=range(0, 10)
-  )
-  parser.add_argument(
-    "--ignore-encrypted", action="store_true",
-    help="skip main binary encryption check"
-  )
-  parser.add_argument(
-    "--overwrite", action="store_true",
-    help="overwrite existing files without confirming"
-  )
-
-  parser.add_argument(
-    "--version", action="version", version="cyan v1.4.6"
-  )
-
-  from cyan import logic
-  logic.main(parser)
+    # ─── Dispatch ────────────────────────────────────────────────
+    cli_checks.check_for_repeats(parser)
+    logic.main(parser)
+    return 0
 
 
+# Required by pipx/entry_points
 if __name__ == "__main__":
-  main()
-
+    sys.exit(main())

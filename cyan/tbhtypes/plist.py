@@ -1,151 +1,190 @@
+import os
 import re
-import sys
 import plistlib
 from glob import glob
 from typing import Optional, Any
+from cyan.colors import OK, INFO, WARN, ERR, val
 
-# some third-party framework plists have a malformed DOCTYPE (e.g. `\>` instead
-# of `>`) that expat rejects under UTF-8 locales but silently accepts under POSIX.
-# plistlib never uses the DOCTYPE anyway, so strip it and retry on parse failure.
+# Some third-party framework plists ship a malformed DOCTYPE (e.g. `\>` instead
+# of `>`) that expat rejects under UTF-8 locales but silently accepts under
+# POSIX. plistlib never uses the DOCTYPE, so strip it and retry on parse failure.
 _DOCTYPE = re.compile(rb"<!DOCTYPE[^>]*>")
 
+
 class Plist:
-  def __init__(
-      self, path: str, app_path: Optional[str] = None, throw: bool = True
-  ):
-    try:
-      with open(path, "rb") as f:
-        data = f.read()
+    def __init__(self, path: str, app_path: Optional[str] = None, throw: bool = True):
+        self.path = path
+        self.app_path = app_path
+        self.data: dict[str, Any] = {}
+        self.success = False
 
-      try:
-        self.data: dict[str, Any] = plistlib.loads(data)
-      except Exception:
-        self.data = plistlib.loads(_DOCTYPE.sub(b"", data))
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
 
-      self.success = True
-    except Exception as e:
-      if throw:
-        sys.exit(f"[!] couldn't read {path}: {e}")
+            try:
+                self.data = plistlib.loads(raw)
+            except Exception:
+                self.data = plistlib.loads(_DOCTYPE.sub(b"", raw))
+                print(f"{WARN} Malformed DOCTYPE in {val(os.path.basename(path))} → stripped and retried")
 
-      self.success = False
+            self.success = True
+        except Exception as e:
+            if throw:
+                raise RuntimeError(f"{ERR} Couldn't read plist: {val(path)} → {e}")
 
-    self.path = path
-    self.app_path = app_path
+    # ─── Mapping Protocol ─────────────────────────────────────────
 
-  def __getitem__(self, key: str) -> Any:
-    return self.data.get(key, None)
+    def __getitem__(self, key: str) -> Any:
+        return self.data.get(key)
 
-  def __setitem__(self, key: str, val: Any) -> None:
-    self.data[key] = val
+    def __setitem__(self, key: str, value: Any) -> None:
+        self.data[key] = value
 
-  def __contains__(self, key: str) -> bool:
-    return key in self.data
+    def __contains__(self, key: str) -> bool:
+        return key in self.data
 
-  def save(self) -> None:
-    with open(self.path, "wb") as f:
-      plistlib.dump(self.data, f)
+    def setdefault(self, key: str, default: Any) -> Any:
+        if key not in self.data:
+            self.data[key] = default
+        return self.data[key]
 
-  def remove(self, key: str) -> bool:
-    try:
-      del self.data[key]
-      self.save()
-      return True
-    except KeyError:
-      return False
+    # ─── Persistence ──────────────────────────────────────────────
 
-  def change(self, val: Any, *keys: str) -> bool:
-    try:
-      if all(self[key] == val for key in keys):
+    def save(self) -> None:
+        with open(self.path, "wb") as f:
+            plistlib.dump(self.data, f)
+
+    # ─── Mutations ────────────────────────────────────────────────
+
+    def remove(self, key: str) -> bool:
+        if key in self.data:
+            del self.data[key]
+            self.save()
+            return True
         return False
-      raise KeyError
-    except KeyError:
-      for key in keys:
-        self[key] = val
 
-    self.save()
-    return True
+    def set_if_changed(self, value: Any, *keys: str) -> bool:
+        """
+        Sets the given value for any key where the current value differs.
+        Returns True if any change was made.
+        """
+        if all(self.data.get(k) == value for k in keys):
+            return False
 
-  def remove_uisd(self) -> None:
-    if self.remove("UISupportedDevices"):
-      print("[*] removed UISupportedDevices")
-    else:
-      print("[?] no UISupportedDevices")
+        for k in keys:
+            self.data[k] = value
+        self.save()
+        return True
 
-  def enable_documents(self) -> None:
-    c1 = self.change(True, "UISupportsDocumentBrowser")
-    c2 = self.change(True, "UIFileSharingEnabled")
+    # ─── Feature Toggles ──────────────────────────────────────────
 
-    if c1 or c2:
-      print("[*] enabled documents support")
-    else:
-      print("[?] documents support was already enabled")
+    def remove_uisd(self) -> None:
+        if self.remove("UISupportedDevices"):
+            print(f"{OK} Removed UISupportedDevices")
+        else:
+            print(f"{INFO} No UISupportedDevices to remove")
 
-  def change_name(self, name: str) -> None:
-    if self.change(name, "CFBundleName", "CFBundleDisplayName"):
-      print(f"[*] changed name to \"{name}\"")
-      changed = 0
+    def enable_documents(self) -> None:
+        changed = (
+            self.set_if_changed(True, "UISupportsDocumentBrowser") |
+            self.set_if_changed(
+                True,
+                "UIFileSharingEnabled",
+                "LSSupportsOpeningDocumentsInPlace",
+            )
+        )
+        if changed:
+            print(f"{OK} Enabled document support")
+        else:
+            print(f"{INFO} Document support already enabled")
 
-      for lproj in glob(f"{self.app_path}/*.lproj"):
-        try:
-          pl = Plist(f"{lproj}/InfoPlist.strings", None, False)
-          pl.change(name, "CFBundleName", "CFBundleDisplayName")
-          pl.save()
-          changed += 1
-        except Exception:
-          pass  # file might not exist
+    def enable_promotion(self) -> None:
+        if self.set_if_changed(True, "CADisableMinimumFrameDurationOnPhone"):
+            print(f"{OK} Enabled ProMotion (120Hz)")
+        else:
+            print(f"{INFO} ProMotion already enabled")
 
-      if changed != 0:
-        print(f"[*] changed \033[96m{changed}\033[0m localized names")
-    else:
-      print(f"[?] name was already \"{name}\"")
+    # ─── App Identity ─────────────────────────────────────────────
 
-  def change_version(self, version: str) -> None:
-    if self.change(version, "CFBundleVersion", "CFBundleShortVersionString"):
-      print(f"[*] changed version to \"{version}\"")
-    else:
-      print(f"[?] version was already \"{version}\"")
+    def change_name(self, name: str) -> None:
+        if not self.set_if_changed(name, "CFBundleName", "CFBundleDisplayName"):
+            print(f"{INFO} Name already set to {val(name)}")
+            return
 
-  def change_bundle_id(self, bundle_id: str) -> None:
-    orig = self["CFBundleIdentifier"]
+        print(f"{OK} Changed app name → {val(name)}")
 
-    if self.change(bundle_id, "CFBundleIdentifier"):
-      print(f"[*] changed bundle id to \"{bundle_id}\"")
-      changed = 0
+        if not self.app_path:
+            return
 
-      # change all other bundle ids
-      for ext in glob(f"{self.app_path}/*/*.appex"):
-        try:
-          pl = Plist(f"{ext}/Info.plist", None, False)
-          current = pl["CFBundleIdentifier"]
-          pl["CFBundleIdentifier"] = current.replace(orig, bundle_id)
-          pl.save()
-          changed += 1
-        except Exception:
-          pass  # how tf would it not exist? idk
+        changed = 0
+        for lproj_dir in glob(f"{self.app_path}/*.lproj"):
+            try:
+                localized_plist = Plist(f"{lproj_dir}/InfoPlist.strings", throw=False)
+                if localized_plist.set_if_changed(name, "CFBundleName", "CFBundleDisplayName"):
+                    changed += 1
+            except Exception:
+                continue
 
-      if changed != 0:
-        print(f"[*] changed \033[96m{changed}\033[0m other bundle ids")
-    else:
-      print(f"[?] bundle id was already \"{bundle_id}\"")
+        if changed:
+            noun = "entry" if changed == 1 else "entries"
+            print(f"{OK} Changed {val(changed)} localized name {noun}")
 
-  def change_minimum_version(self, minimum: str) -> None:
-    if self.change(minimum, "MinimumOSVersion"):
-      print(f"[*] changed minimum version to \"{minimum}\"")
-    else:
-      print(f"[?] minimum version was already \"{minimum}\"")
+    def change_version(self, version: str) -> None:
+        if self.set_if_changed(version, "CFBundleVersion", "CFBundleShortVersionString"):
+            print(f"{OK} Changed version → {val(version)}")
+        else:
+            print(f"{INFO} Version already set to {val(version)}")
 
-  def merge_plist(self, path: str) -> None:
-    pl = Plist(path, throw=False)
-    if not pl.success:
-      return print(f"[!] couldn't parse {path}")
+    def change_bundle_id(self, bundle_id: str) -> None:
+        original = self["CFBundleIdentifier"]
 
-    changed = False
-    for k, v in pl.data.items():
-      if self.change(v, k):
-        changed = True
+        if not self.set_if_changed(bundle_id, "CFBundleIdentifier"):
+            print(f"{INFO} Bundle ID already set to {val(bundle_id)}")
+            return
 
-    if not changed:
-      print("[?] no modified plist entries")
-    else:
-      print("[*] set plist keys:", ", ".join(pl.data))
+        print(f"{OK} Changed bundle ID → {val(bundle_id)}")
 
+        if not self.app_path or not original:
+            return
+
+        changed = 0
+        for appex in glob(f"{self.app_path}/*/*.appex"):
+            try:
+                ext_plist = Plist(f"{appex}/Info.plist", throw=False)
+                current = ext_plist["CFBundleIdentifier"]
+                if current and original in current:
+                    ext_plist["CFBundleIdentifier"] = current.replace(original, bundle_id)
+                    ext_plist.save()
+                    changed += 1
+            except Exception:
+                continue
+
+        if changed:
+            noun = "extension" if changed == 1 else "extensions"
+            print(f"{OK} Changed bundle ID in {val(changed)} {noun}")
+
+    def change_minimum_version(self, minimum: str) -> None:
+        if self.set_if_changed(minimum, "MinimumOSVersion"):
+            print(f"{OK} Changed minimum OS version → {val(minimum)}")
+        else:
+            print(f"{INFO} Minimum OS version already set to {val(minimum)}")
+
+    # ─── Merge ────────────────────────────────────────────────────
+
+    def merge_plist(self, path: str) -> None:
+        other = Plist(path, throw=False)
+        if not other.success:
+            print(f"{ERR} Couldn't parse plist at {val(path)}")
+            return
+
+        changed: list[str] = []
+
+        for k, v in other.data.items():
+            if self.set_if_changed(v, k):
+                changed.append(k)
+
+        if changed:
+            print(f"{OK} Set plist keys → {val(', '.join(changed))}")
+        else:
+            print(f"{INFO} No modified plist entries")
