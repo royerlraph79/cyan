@@ -123,12 +123,8 @@ class MainExecutable(Executable):
                 for ext in (".deb", ".dylib", ".framework")
             ):
                 os.makedirs(frameworks_dir, exist_ok=True)
-                subprocess.run(
-                    [self.nt, "-add_rpath", "@executable_path/Frameworks", self.path],
-                    stderr=subprocess.DEVNULL,
-                    stdout=subprocess.DEVNULL,
-                    check=False,
-                )
+                with self.editable():
+                    self.add_rpath("@executable_path/Frameworks")
 
             # Extract .deb files (mutates tweaks)
             cwd = os.getcwd()
@@ -159,8 +155,9 @@ class MainExecutable(Executable):
                     local = shutil.copy2(path, tmpdir)
                     exe = Executable(local)
 
-                    exe.fix_common_dependencies(needed)
-                    exe.fix_dependencies(tweaks, inject_to_path)
+                    with exe.editable():
+                        exe.fix_common_dependencies(needed)
+                        exe.fix_dependencies(tweaks, inject_to_path)
 
                     if inject_to_path:
                         dest = os.path.join(self.bundle_path, name)

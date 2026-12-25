@@ -1,9 +1,10 @@
 import os
 import subprocess
-from typing import Iterable
+from contextlib import contextmanager
+from typing import Iterator
 
 from cyan import tbhutils
-from cyan.colors import OK, val
+from cyan.colors import OK, ERR, val
 
 
 class Executable:
@@ -83,6 +84,29 @@ class Executable:
             check=False,
         )
 
+    @contextmanager
+    def editable(self) -> Iterator[None]:
+        """
+        Make the binary safe for install_name_tool during the block, then
+        leave it unsigned.
+
+        install_name_tool refuses a file whose link-edit data doesn't exactly
+        fill __LINKEDIT, or whose signature is out of place. `ldid -r` can
+        cause the first by leaving alignment padding behind, and some IPAs
+        arrive with the second. Signing with `ldid -S` first gives a layout it
+        accepts, so the signature may only be stripped after the edits.
+
+        This drops entitlements; stash them first if they matter.
+        """
+        subprocess.run(
+            [self.ldid, "-S", self.path],
+            stderr=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            check=False,
+        )
+        yield
+        self.remove_signature()
+
     def fakesign(self) -> bool:
         """Apply fake signature using ldid; returns success status."""
         return subprocess.run(
@@ -103,28 +127,49 @@ class Executable:
 
     # ─── Dependency Manipulation ─────────────────────────────────
 
-    def change_dependency(self, old: str, new: str) -> None:
-        """Update a single dependency reference using install_name_tool."""
-        subprocess.run(
+    def change_dependency(self, old: str, new: str) -> bool:
+        """
+        Update a single dependency reference using install_name_tool.
+
+        Call inside `editable()`. Prints the reason and returns False if the
+        tool refuses the edit.
+        """
+        proc = subprocess.run(
             [self.nt, "-change", old, new, self.path],
-            stderr=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
             check=False,
         )
+        if proc.returncode != 0:
+            print(f"{ERR} Couldn't change dependency in {val(self.bn)} → {old}\n{proc.stderr.strip()}")
+            return False
+
+        return True
+
+    def add_rpath(self, rpath: str) -> bool:
+        """Add an LC_RPATH; one that is already present counts as success."""
+        proc = subprocess.run(
+            [self.nt, "-add_rpath", rpath, self.path],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0 and "would duplicate path" not in proc.stderr:
+            print(f"{ERR} Couldn't add rpath to {val(self.bn)} → {rpath}\n{proc.stderr.strip()}")
+            return False
+
+        return True
 
     def fix_common_dependencies(self, needed: set[str]) -> None:
         """
         Replace known common framework paths with cleaner @rpath versions.
-        Tracks which ones were used in `needed`.
+        Tracks which ones were used in `needed`. Call inside `editable()`.
         """
-        self.remove_signature()
-
         for dep in self.get_dependencies():
             for key, info in self.common.items():
                 if key in dep.lower():
                     needed.add(key)
-                    if dep != info["path"]:
-                        self.change_dependency(dep, info["path"])
+                    if dep != info["path"] and self.change_dependency(dep, info["path"]):
                         print(f"{OK} Fixed common dependency in {val(self.bn)} → {dep} → {val(info['path'])}")
 
     def fix_dependencies(
@@ -136,6 +181,8 @@ class Executable:
         Rewrites dependency paths for injected tweaks/dylibs to either:
         - @rpath/
         - @executable_path/
+
+        Call inside `editable()`.
         """
         for dep in self.get_dependencies():
             for cname in tweaks:
@@ -156,8 +203,7 @@ class Executable:
                         f"@rpath/{cname}"
                     )
 
-                if dep != new:
-                    self.change_dependency(dep, new)
+                if dep != new and self.change_dependency(dep, new):
                     print(f"{OK} Fixed dependency in {val(self.bn)} → {dep} → {val(new)}")
 
     # ─── Dependency Discovery ────────────────────────────────────
