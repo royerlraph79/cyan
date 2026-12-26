@@ -1,9 +1,10 @@
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from contextlib import contextmanager
-from typing import Iterator, Optional
+from typing import Any, Iterator, Optional
 
 try:
     import lief  # type: ignore
@@ -53,8 +54,12 @@ class MainExecutable(Executable):
     def __init__(self, path: str, bundle_path: str):
         super().__init__(path)
         self.bundle_path = bundle_path
-        self.inj: Optional[object] = None
-        self._linked_ids: Optional[set[str]] = None
+        self.inj: Any = None
+        self._linked: Optional[list[str]] = None
+
+        # Where inject() put each dylib/framework, by file name.
+        self.load_paths: dict[str, str] = {}
+        self.placed: dict[str, str] = {}
 
         # Prefer insert_dylib if available, otherwise fall back to lief
         self.inj_func = (
@@ -75,12 +80,46 @@ class MainExecutable(Executable):
         @rpath/Orion.framework/Orion and @executable_path/Orion.framework/Orion
         are the same framework binary.
         """
-        return os.path.basename(path.rstrip("/"))
+        parts = path.rstrip("/").split("/")
+        if len(parts) > 1 and parts[-2].endswith(".framework"):
+            return "/".join(parts[-2:])
+        return parts[-1]
+
+    def _links_to(self, path: str) -> list[str]:
+        """
+        Return the load commands that already point at the same library.
+
+        System libraries never count, even when a tweak shares their name.
+        """
+        if self._linked is None:
+            self._linked = self.linked_libraries()
+
+        ident = self._lc_identity(path)
+        return [
+            lib for lib in self._linked
+            if self._lc_identity(lib) == ident
+            and not lib.startswith(("/usr/lib/", "/System/"))
+        ]
+
+    def _relink(self, old: str, new: str) -> bool:
+        """Point an existing load command somewhere else."""
+        if self.inj is not None:
+            for lib in self.inj.libraries:
+                if lib.name == old:
+                    lib.name = new
+        else:
+            with self.editable():
+                if not self.change_dependency(old, new):
+                    return False
+
+        self._linked = [new if lib == old else lib for lib in self._linked or []]
+        return True
 
     def inject_once(self, cmd: str) -> bool:
         """
         Add a load command for `cmd`, but only if the binary doesn't already
-        link that library.
+        link that library. If it links it from another path, that load command
+        is changed to `cmd`.
 
         dyld hard-aborts the process at launch with
             duplicate linked dylib '<path>'
@@ -89,19 +128,74 @@ class MainExecutable(Executable):
         Replacing the dylib *file* on disk (tbhutils.delete_if_exists) does
         not remove the load command that is already in the Mach-O header.
         """
-        if self._linked_ids is None:
-            self._linked_ids = {
-                self._lc_identity(lib) for lib in self.linked_libraries()
-            }
+        linked = self._links_to(cmd)
+        ident = val(self._lc_identity(cmd))
 
-        ident = self._lc_identity(cmd)
-        if ident in self._linked_ids:
-            print(f"{WARN} {val(ident)} is already linked → reusing existing load command")
+        if cmd in linked:
+            print(f"{WARN} {ident} is already linked → reusing existing load command")
+            return False
+
+        if linked:
+            if self._relink(linked[0], cmd):
+                print(f"{OK} {ident} was linked from {linked[0]} → now {val(cmd)}")
             return False
 
         self.inj_func(cmd)
-        self._linked_ids.add(ident)
+        if self._linked is not None:
+            self._linked.append(cmd)
         return True
+
+    def _placement(self, name: str, inject_to_path: bool) -> tuple[str, str]:
+        """
+        Return (load path, destination) for a dylib or framework.
+
+        If the app already loads it from one of the two places cyan uses, it
+        stays there. Moving it would leave the old copy loading, or break other
+        tweaks that link it at that path.
+        """
+        rel = name
+        if name.endswith(".framework"):
+            rel = f"{name}/{name.removesuffix('.framework')}"
+
+        root = os.path.join(self.bundle_path, name)
+        frameworks = os.path.join(self.bundle_path, "Frameworks", name)
+
+        # Only these exact paths: a load command is untrusted input, and what
+        # it names gets deleted and replaced.
+        spots = {
+            f"@rpath/{rel}": frameworks,
+            f"@executable_path/Frameworks/{rel}": frameworks,
+            f"@loader_path/Frameworks/{rel}": frameworks,
+            f"@executable_path/{rel}": root,
+            f"@loader_path/{rel}": root,
+        }
+
+        default = f"@executable_path/{rel}" if inject_to_path else f"@rpath/{rel}"
+        linked = self._links_to(default)
+        if default not in linked:
+            for lib in linked:
+                if lib in spots:
+                    return lib, spots[lib]
+
+        return default, spots[default]
+
+    def _location(self, dest: str) -> str:
+        """Describe the folder `dest` is in, for messages."""
+        in_root = os.path.dirname(dest) == self.bundle_path
+        return "@executable_path" if in_root else "@executable_path/Frameworks"
+
+    def _refresh_other_copy(self, name: str, dest: str) -> None:
+        """Replace a second, older copy of an item cyan has just updated."""
+        for folder in (self.bundle_path, os.path.join(self.bundle_path, "Frameworks")):
+            other = os.path.join(folder, name)
+            if other == dest or not os.path.exists(other):
+                continue
+
+            tbhutils.delete_if_exists(other, os.path.relpath(other, self.bundle_path))
+            if os.path.isdir(dest):
+                shutil.copytree(dest, other)
+            else:
+                shutil.copy2(dest, other)
 
     def inject(
         self,
@@ -131,11 +225,15 @@ class MainExecutable(Executable):
             try:
                 for name, path in list(tweaks.items()):
                     if name.endswith(".deb"):
-                        tbhutils.extract_deb(path, tweaks, tmpdir)
+                        tbhutils.extract_deb(name, path, tweaks, tmpdir)
             finally:
                 os.chdir(cwd)
 
             needed: set[str] = set()
+
+            for name, path in tweaks.items():
+                if name.endswith((".dylib", ".framework")) and not os.path.islink(path):
+                    self.load_paths[name], self.placed[name] = self._placement(name, inject_to_path)
 
             # ─── Inject tweaks ───────────────────────────────────────
 
@@ -152,40 +250,39 @@ class MainExecutable(Executable):
 
                 # ── Dynamic libraries (.dylib)
                 elif name.endswith(".dylib"):
-                    local = shutil.copy2(path, tmpdir)
+                    local = shutil.copy2(path, os.path.join(tmpdir, name))
                     exe = Executable(local)
 
-                    with exe.editable():
-                        exe.fix_common_dependencies(needed)
-                        exe.fix_dependencies(tweaks, inject_to_path)
+                    if not exe.rewrite_dependencies(self.load_paths, needed):
+                        exe.remove_signature()
 
-                    if inject_to_path:
-                        dest = os.path.join(self.bundle_path, name)
-                        self.inject_once(f"@executable_path/{name}")
-                        location = "@executable_path"
-                    else:
-                        dest = os.path.join(frameworks_dir, name)
-                        self.inject_once(f"@rpath/{name}")
-                        location = "@executable_path/Frameworks"
+                    dest = self.placed[name]
+                    location = self._location(dest)
+                    was_linked = bool(self._links_to(self.load_paths[name]))
+                    self.inject_once(self.load_paths[name])
 
                     existed = tbhutils.delete_if_exists(dest, name)
                     shutil.move(local, dest)
+                    if was_linked:
+                        self._refresh_other_copy(name, dest)
 
                 # ── Frameworks (.framework)
                 elif name.endswith(".framework"):
                     binary = name.removesuffix(".framework")
 
-                    if inject_to_path:
-                        dest = os.path.join(self.bundle_path, name)
-                        self.inject_once(f"@executable_path/{name}/{binary}")
-                        location = "@executable_path"
-                    else:
-                        dest = os.path.join(frameworks_dir, name)
-                        self.inject_once(f"@rpath/{name}/{binary}")
-                        location = "@executable_path/Frameworks"
+                    dest = self.placed[name]
+                    location = self._location(dest)
+                    was_linked = bool(self._links_to(self.load_paths[name]))
+                    self.inject_once(self.load_paths[name])
 
                     existed = tbhutils.delete_if_exists(dest, name)
                     shutil.copytree(path, dest)
+
+                    if os.path.isfile(os.path.join(dest, binary)):
+                        exe = Executable(os.path.join(dest, binary))
+                        exe.rewrite_dependencies(self.load_paths, needed)
+                    if was_linked:
+                        self._refresh_other_copy(name, dest)
 
                 # ── Other files
                 else:
@@ -194,26 +291,34 @@ class MainExecutable(Executable):
                     try:
                         shutil.copytree(path, dest)
                     except NotADirectoryError:
-                        shutil.copy2(path, self.bundle_path)
+                        shutil.copy2(path, dest)
                     location = "@executable_path"
 
                 if not existed:
                     print(f"{OK} Injected {val(name)} → {val(location)}")
 
-            # Orion requires Substrate
+            # Orion requires Substrate; CepheiUI and CepheiPrefs require Cephei
             if "orion." in needed:
                 needed.add("substrate.")
+            if needed & {"cepheiui.", "cepheiprefs."}:
+                needed.add("cephei.")
 
             # ─── Auto-inject required common frameworks ──────────────
 
             for key in needed:
                 framework = self.common[key]["name"]
+                if framework in self.placed:
+                    continue  # the user supplied their own
+
                 dest = os.path.join(frameworks_dir, framework)
                 existed = tbhutils.delete_if_exists(dest, framework)
                 shutil.copytree(
                     os.path.join(self.install_dir, "extras", framework),
                     dest,
                 )
+
+                binary = framework.removesuffix(".framework")
+                Executable(os.path.join(dest, binary)).rewrite_dependencies(self.load_paths, quiet=True)
 
                 if not existed:
                     print(f"{OK} Auto-injected {val(framework)}")
@@ -246,7 +351,7 @@ class MainExecutable(Executable):
         if self.sign_with_entitlements(entitlements):
             print(f"{OK} Entitlements replaced")
         else:
-            print(f"{ERR} Failed to replace entitlements")
+            sys.exit(f"{ERR} Failed to replace entitlements")
 
     def sign_with_entitlements(self, entitlements: str) -> bool:
         """

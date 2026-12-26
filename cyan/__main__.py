@@ -46,7 +46,7 @@ def main() -> int:
     # ─── Behavior ────────────────────────────────────────────────
     behavior = parser.add_argument_group("Behavior")
     behavior.add_argument("-p", "--inject-to-path", action="store_true", help="Inject into @executable_path instead of Frameworks")
-    behavior.add_argument("-c", "--compress", type=int, default=6, metavar="LEVEL", help="IPA compression level (0–9, default: 6)")
+    behavior.add_argument("-c", "--compress", type=int, choices=range(10), default=6, metavar="LEVEL", help="IPA compression level (0–9, default: 6)")
     behavior.add_argument("--ignore-encrypted", action="store_true", help="Skip main binary encryption check")
     behavior.add_argument("--overwrite", action="store_true", help="Overwrite output without confirmation")
 

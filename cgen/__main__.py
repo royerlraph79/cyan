@@ -4,10 +4,13 @@
 import os
 import sys
 import json
+import tempfile
 import zipfile
 import argparse
 
+from cyan.cli_checks import check_for_repeats
 from cyan.colors import WARN, ERR, STEP, PROMPT, val
+from cyan.tbhutils import _discard, _output_mode
 
 
 def main() -> None:
@@ -57,6 +60,7 @@ def main() -> None:
     features.add_argument("-p", "--inject-to-path", action="store_true", help="Inject into @executable_path instead of Frameworks")
     features.add_argument("-a", "--inject-all", action="store_true", help="Inject into all app extensions")
 
+    check_for_repeats(parser)
     generate_cyan_file(parser)
 
 
@@ -81,6 +85,12 @@ def generate_cyan_file(parser: argparse.ArgumentParser) -> None:
         if missing:
             parser.error(f"Missing file(s): {', '.join(missing)}")
 
+        seen: dict[str, str] = {}
+        for f in args.file:
+            name, real = os.path.basename(f.rstrip("/")), os.path.realpath(f)
+            if seen.setdefault(name, real) != real:
+                parser.error(f'Two items are named "{name}"; only one of them could be injected')
+
     if not output.endswith(".cyan"):
         print(f"{STEP} Appended {val('.cyan')} extension to output")
         output += ".cyan"
@@ -90,6 +100,8 @@ def generate_cyan_file(parser: argparse.ArgumentParser) -> None:
             choice = input(f"{PROMPT} {val(output)} already exists. Overwrite? [Y/n] ").strip().lower()
         except KeyboardInterrupt:
             sys.exit(f"\n{WARN} Cancelled")
+        except EOFError:
+            sys.exit(f"\n{ERR} {val(output)} already exists, and there is no terminal to ask in. Remove it first.")
 
         if choice not in ("y", "yes", ""):
             sys.exit(f"{WARN} Aborted")
@@ -106,28 +118,45 @@ def generate_cyan_file(parser: argparse.ArgumentParser) -> None:
 
     print(f"{STEP} Generating {val('.cyan')}...")
 
-    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
-        with zf.open("config.json", "w") as f:
-            f.write(json.dumps(config).encode())
+    # Build beside the destination, then move into place, so a failure can't
+    # destroy an existing file. Files dated before 1980 are stored as 1980.
+    output = os.path.realpath(output)
+    mode = _output_mode(output)
+    handle, staging = tempfile.mkstemp(dir=os.path.dirname(output), prefix=".cyan-", suffix=".cyan")
+    os.close(handle)
 
-        if args.file:
-            for item in args.file:
-                if os.path.isfile(item):
-                    zf.write(item, f"inject/{os.path.basename(item)}")
-                else:
-                    root = item.rstrip("/")
-                    for dp, _, files in os.walk(root):
-                        for name in files:
-                            full = os.path.join(dp, name)
-                            rel = os.path.relpath(full, os.path.dirname(root))
-                            zf.write(full, f"inject/{rel}")
+    try:
+        with zipfile.ZipFile(
+            staging, "w", zipfile.ZIP_DEFLATED, compresslevel=1, strict_timestamps=False
+        ) as zf:
+            with zf.open("config.json", "w") as f:
+                f.write(json.dumps(config).encode())
 
-        if args.icon:
-            zf.write(args.icon, "icon.idk")
-        if args.plist:
-            zf.write(args.plist, "merge.plist")
-        if args.entitlements:
-            zf.write(args.entitlements, "new.entitlements")
+            if args.file:
+                for item in args.file:
+                    if os.path.isfile(item):
+                        zf.write(item, f"inject/{os.path.basename(item)}")
+                    else:
+                        root = item.rstrip("/")
+                        for dp, _, files in os.walk(root):
+                            for name in files:
+                                full = os.path.join(dp, name)
+                                rel = os.path.relpath(full, os.path.dirname(root))
+                                zf.write(full, f"inject/{rel}")
+
+            if args.icon:
+                zf.write(args.icon, "icon.idk")
+            if args.plist:
+                zf.write(args.plist, "merge.plist")
+            if args.entitlements:
+                zf.write(args.entitlements, "new.entitlements")
+
+        os.chmod(staging, mode)
+        os.replace(staging, output)
+
+    except BaseException:
+        _discard(staging)
+        raise
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 import os
 import subprocess
 from contextlib import contextmanager
-from typing import Iterator
+from typing import Iterator, Optional
 
 from cyan import tbhutils
 from cyan.colors import OK, ERR, val
@@ -160,51 +160,60 @@ class Executable:
 
         return True
 
-    def fix_common_dependencies(self, needed: set[str]) -> None:
-        """
-        Replace known common framework paths with cleaner @rpath versions.
-        Tracks which ones were used in `needed`. Call inside `editable()`.
-        """
-        for dep in self.get_dependencies():
+    def _fixed_path(
+        self,
+        dep: str,
+        paths: dict[str, str],
+        needed: Optional[set[str]],
+    ) -> Optional[tuple[str, str]]:
+        """Return (new path, description) for `dep`, or None to leave it."""
+        # Whole components only: "Two.dylib" must not match "libTwo.dylib".
+        for part in dep.split("/"):
+            if part in paths:
+                return paths[part], "dependency"
+
+        if needed is not None:
             for key, info in self.common.items():
                 if key in dep.lower():
+                    # A copy supplied by the user wins over the bundled one.
+                    if info["name"] in paths:
+                        return paths[info["name"]], "common dependency"
                     needed.add(key)
-                    if dep != info["path"] and self.change_dependency(dep, info["path"]):
-                        print(f"{OK} Fixed common dependency in {val(self.bn)} → {dep} → {val(info['path'])}")
+                    return info["path"], "common dependency"
 
-    def fix_dependencies(
+        return None
+
+    def rewrite_dependencies(
         self,
-        tweaks: dict[str, str],
-        inject_to_path: bool = False,
-    ) -> None:
+        paths: dict[str, str],
+        needed: Optional[set[str]] = None,
+        quiet: bool = False,
+    ) -> bool:
         """
-        Rewrites dependency paths for injected tweaks/dylibs to either:
-        - @rpath/
-        - @executable_path/
+        Point this binary's dependencies at where cyan puts them.
 
-        Call inside `editable()`.
+        `paths` maps an injected item's file name to its load path. If `needed`
+        is given, known common frameworks are fixed too, and the ones cyan has
+        to bundle are added to it.
+
+        A binary with nothing to change is left untouched, signature included.
+        Returns True if it was edited, in which case it is now unsigned.
         """
+        changes: dict[str, tuple[str, str]] = {}
         for dep in self.get_dependencies():
-            for cname in tweaks:
-                if cname not in dep:
-                    continue
+            fixed = self._fixed_path(dep, paths, needed)
+            if fixed is not None and fixed[0] != dep:
+                changes[dep] = fixed
 
-                if cname.endswith(".framework"):
-                    base = cname.removesuffix(".framework")
-                    new = (
-                        f"@executable_path/{cname}/{base}"
-                        if inject_to_path else
-                        f"@rpath/{cname}/{base}"
-                    )
-                else:
-                    new = (
-                        f"@executable_path/{cname}"
-                        if inject_to_path else
-                        f"@rpath/{cname}"
-                    )
+        if not changes:
+            return False
 
-                if dep != new and self.change_dependency(dep, new):
-                    print(f"{OK} Fixed dependency in {val(self.bn)} → {dep} → {val(new)}")
+        with self.editable():
+            for dep, (new, what) in changes.items():
+                if self.change_dependency(dep, new) and not quiet:
+                    print(f"{OK} Fixed {what} in {val(self.bn)} → {dep} → {val(new)}")
+
+        return True
 
     # ─── Dependency Discovery ────────────────────────────────────
 

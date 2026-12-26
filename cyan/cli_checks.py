@@ -39,6 +39,15 @@ def _option_table(parser: ArgumentParser) -> dict[str, tuple[str, bool]]:
     return table
 
 
+def _find_long(name: str, table: dict[str, tuple[str, bool]]) -> Optional[tuple[str, bool]]:
+    """Look up a long option, including the unique abbreviations argparse allows."""
+    if name in table:
+        return table[name]
+
+    matches = [option for option in table if option.startswith(name)]
+    return table[matches[0]] if len(matches) == 1 else None
+
+
 def _occurrences(argv: list[str], table: dict[str, tuple[str, bool]]) -> dict[str, list[_Use]]:
     """
     Record where each option was used, walking argv the way argparse does.
@@ -58,7 +67,7 @@ def _occurrences(argv: list[str], table: dict[str, tuple[str, bool]]) -> dict[st
 
         if token.startswith("--") and len(token) > 2:
             name, sep, inline = token.partition("=")
-            entry = table.get(name)
+            entry = _find_long(name, table)
             if entry is None:
                 continue
 

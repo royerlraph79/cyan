@@ -2,14 +2,14 @@ import os
 import shutil
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
-from glob import glob
+from glob import escape, glob
 from uuid import uuid4
 from typing import Optional, Literal
 
 from .executable import Executable
 from .main_executable import MainExecutable
 from .plist import Plist
-from cyan.colors import OK, INFO, WARN, BULLET, val
+from cyan.colors import OK, INFO, WARN, ERR, BULLET, val
 
 
 class AppBundle:
@@ -17,8 +17,13 @@ class AppBundle:
         """Initialize the AppBundle from the given app path."""
         self.path = path
         self.plist = Plist(os.path.join(path, "Info.plist"), path)
+
+        binary = self.plist["CFBundleExecutable"]
+        if not binary:
+            raise RuntimeError(f"{ERR} No CFBundleExecutable in {val(os.path.basename(path))}")
+
         self.executable = MainExecutable(
-            os.path.join(path, self.plist["CFBundleExecutable"]),
+            os.path.join(path, binary),
             path
         )
         self.cached_executables: list[str] | None = None
@@ -28,21 +33,6 @@ class AppBundle:
     def _invalidate_cache(self) -> None:
         """Invalidate the executable discovery cache."""
         self.cached_executables = None
-
-    def _remove_empty_top_level_dirs(self) -> None:
-        """Remove empty top-level folders from the app bundle."""
-        try:
-            for entry in os.scandir(self.path):
-                if entry.is_dir(follow_symlinks=False):
-                    try:
-                        with os.scandir(entry.path) as it:
-                            if next(it, None) is None:
-                                shutil.rmtree(entry.path)
-                                print(f"{OK} Removed empty folder → {val(entry.name)}")
-                    except FileNotFoundError:
-                        pass
-        except FileNotFoundError:
-            pass
 
     # ─── Removal Operations ──────────────────────────────────────
 
@@ -82,8 +72,7 @@ class AppBundle:
             print(f"{INFO} No Watch app present")
             return
 
-        if self.remove(*present):
-            self._remove_empty_top_level_dirs()
+        self.remove(*present)
 
         primary = {"Watch", "WatchKit", "com.apple.WatchPlaceholder"}
         removed_primary = [n for n in present if n in primary]
@@ -107,14 +96,14 @@ class AppBundle:
         return [
             path
             for ext in extensions
-            for path in glob(os.path.join(self.path, f"**/{ext}"), recursive=True)
+            for path in glob(os.path.join(escape(self.path), f"**/{ext}"), recursive=True)
         ]
 
     def get_all_appex(self) -> list[str]:
         """Get a list of extension bundles (appex)."""
         return (
-            glob(os.path.join(self.path, "Extensions", "*.appex")) +
-            glob(os.path.join(self.path, "PlugIns", "*.appex"))
+            glob(os.path.join(escape(self.path), "Extensions", "*.appex")) +
+            glob(os.path.join(escape(self.path), "PlugIns", "*.appex"))
         )
 
     # ─── Mass Operations ─────────────────────────────────────────
@@ -130,14 +119,21 @@ class AppBundle:
         self,
         target: Optional[str],
         method: Literal["fakesign", "thin"],
-    ) -> tuple[str, bool]:
+    ) -> tuple[str, Optional[bool]]:
+        """Return (name, changed); changed is None if there is no binary."""
         if target is None:
             exe = self.executable
         elif target.endswith(".dylib"):
             exe = Executable(target)
         else:
-            pl = Plist(os.path.join(target, "Info.plist"))
-            exe = Executable(os.path.join(target, pl["CFBundleExecutable"]))
+            # Without a usable plist, assume the binary is named like the bundle.
+            pl = Plist(os.path.join(target, "Info.plist"), throw=False)
+            stem = os.path.splitext(os.path.basename(target))[0]
+            binary = os.path.join(target, pl["CFBundleExecutable"] or stem)
+
+            if not os.path.isfile(binary):
+                return os.path.basename(target), None
+            exe = Executable(binary)
 
         return exe.bn, getattr(exe, method)()
 
@@ -160,6 +156,10 @@ class AppBundle:
         targets: list[Optional[str]] = [None, *self.cached_executables]
         with ThreadPoolExecutor(max_workers=self._operation_workers(len(targets))) as executor:
             results = list(executor.map(lambda target: self._operate_binary(target, method), targets))
+
+        for name, changed in results:
+            if changed is None:
+                print(f"{WARN} Skipped {val(name)} → no executable inside")
 
         operated = [name for name, changed in results if changed]
         count = len(operated)
@@ -185,7 +185,6 @@ class AppBundle:
         """Remove all app extensions."""
         if self.remove("Extensions", "PlugIns"):
             print(f"{OK} Removed app extensions")
-            self._remove_empty_top_level_dirs()
         else:
             print(f"{INFO} No app extensions")
 
@@ -193,7 +192,7 @@ class AppBundle:
         """Remove only encrypted app extensions."""
         removed: list[str] = []
 
-        for plugin in glob(os.path.join(self.path, "*", "*.appex")):
+        for plugin in glob(os.path.join(escape(self.path), "*", "*.appex")):
             try:
                 bundle = AppBundle(plugin)
             except Exception:
@@ -203,12 +202,17 @@ class AppBundle:
                 self.remove(plugin)
                 removed.append(bundle.executable.bn)
 
+                # Drop PlugIns/Extensions once empty, but no other folder: an
+                # empty .lproj still declares a supported language.
+                folder = os.path.dirname(plugin)
+                if not os.listdir(folder):
+                    os.rmdir(folder)
+
         if not removed:
             print(f"{INFO} No encrypted plugins")
         else:
             noun = "plugin" if len(removed) == 1 else "plugins"
             print(f"{OK} Removed encrypted {noun} → {val(', '.join(removed))}")
-            self._remove_empty_top_level_dirs()
 
     # ─── Icon Handling ───────────────────────────────────────────
 
@@ -258,27 +262,35 @@ class AppBundle:
 
     # ─── Injection Logic ─────────────────────────────────────────
 
-    def _deployed_dylib_path(self, dylib_name: str, original_path: str, inject_to_path: bool) -> Optional[str]:
+    def _deployed_dylib_path(self, dylib_name: str, original_path: str) -> Optional[str]:
         """Return the processed dylib copy placed by main-app injection."""
-        deployed_path = os.path.join(
-            self.path,
-            dylib_name if inject_to_path else os.path.join("Frameworks", dylib_name),
-        )
-
-        if os.path.isfile(deployed_path):
-            return deployed_path
-        if os.path.isfile(original_path):
-            return original_path
+        for path in (self.executable.placed.get(dylib_name), original_path):
+            if path and os.path.isfile(path):
+                return path
         return None
+
+    def _extension_load_paths(self) -> dict[str, str]:
+        """
+        Map injected items to load paths that work from inside an extension.
+
+        There @executable_path is the extension, not the app, and the dylibs
+        sit next to each other in the extension's own Frameworks folder.
+        """
+        paths: dict[str, str] = {}
+        for name, path in self.executable.load_paths.items():
+            if name.endswith(".dylib"):
+                paths[name] = f"@loader_path/{name}"
+            elif not path.startswith("@rpath/"):
+                paths[name] = f"@executable_path/../../{path.split('/', 1)[1]}"
+        return paths
 
     def _copy_dylib_into_extension(
         self,
         appex_path: str,
         dylib_name: str,
         dylib_path: str,
-        inject_to_path: bool,
     ) -> bool:
-        source = self._deployed_dylib_path(dylib_name, dylib_path, inject_to_path)
+        source = self._deployed_dylib_path(dylib_name, dylib_path)
         if source is None:
             print(f"{WARN} Skipping {val(dylib_name)} for {val(os.path.basename(appex_path))} → missing dylib")
             return False
@@ -294,13 +306,13 @@ class AppBundle:
                 shutil.rmtree(dest)
 
         shutil.copy2(source, dest)
+        Executable(dest).rewrite_dependencies(self._extension_load_paths(), quiet=True)
         return True
 
     def _inject_into_extension(
         self,
         appex_path: str,
         tweaks: dict[str, str],
-        inject_to_path: bool,
     ) -> None:
         """Inject dylibs into a single extension, if not encrypted."""
         appex_name = os.path.basename(appex_path)
@@ -336,7 +348,6 @@ class AppBundle:
                     appex_path,
                     dylib_name,
                     dylibs[dylib_name],
-                    inject_to_path,
                 ):
                     continue
 
@@ -377,4 +388,4 @@ class AppBundle:
             return
 
         for appex_path in appex_list:
-            self._inject_into_extension(appex_path, tweaks, inject_to_path)
+            self._inject_into_extension(appex_path, tweaks)

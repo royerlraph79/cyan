@@ -29,7 +29,10 @@ def main(parser: ArgumentParser) -> None:
 
     with TemporaryDirectory() as tmpdir, tbhtypes.LeavingCM():
         app_path = tbhutils.get_app(args.i, tmpdir, is_input_ipa)
-        app = tbhtypes.AppBundle(app_path)
+        try:
+            app = tbhtypes.AppBundle(app_path)
+        except (RuntimeError, FileNotFoundError) as e:
+            sys.exit(str(e))
 
         if app.executable.is_encrypted():
             if args.ignore_encrypted:

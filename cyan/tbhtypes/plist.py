@@ -1,7 +1,8 @@
+import codecs
 import os
 import re
 import plistlib
-from glob import glob
+from glob import escape, glob
 from typing import Optional, Any
 from cyan.colors import OK, INFO, WARN, ERR, val
 
@@ -9,6 +10,40 @@ from cyan.colors import OK, INFO, WARN, ERR, val
 # of `>`) that expat rejects under UTF-8 locales but silently accepts under
 # POSIX. plistlib never uses the DOCTYPE, so strip it and retry on parse failure.
 _DOCTYPE = re.compile(rb"<!DOCTYPE[^>]*>")
+
+# A name entry in a text-format .strings file: "CFBundleName" = "Value";
+_STRINGS_NAME = re.compile(
+    r'''(?m)^([ \t]*"?(?:CFBundleName|CFBundleDisplayName)"?\s*=\s*)("(?:[^"\\]|\\.)*"|[^"\s;]+)(?=\s*;)'''
+)
+
+
+def _rename_in_strings(path: str, name: str) -> bool:
+    """
+    Set the app name in a text-format InfoPlist.strings, keeping the rest.
+
+    plistlib can't read that format. Only entries already there are changed;
+    without one, iOS uses the name from Info.plist.
+    """
+    with open(path, "rb") as f:
+        raw = f.read()
+
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    elif raw.startswith(codecs.BOM_UTF8):
+        encoding = "utf-8-sig"
+    else:
+        encoding = "utf-8"
+
+    text = raw.decode(encoding)
+    escaped = name.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+    renamed = _STRINGS_NAME.sub(lambda m: f'{m[1]}"{escaped}"', text)
+
+    if renamed == text:
+        return False
+
+    with open(path, "wb") as f:
+        f.write(renamed.encode(encoding))
+    return True
 
 
 class Plist:
@@ -118,13 +153,20 @@ class Plist:
             return
 
         changed = 0
-        for lproj_dir in glob(f"{self.app_path}/*.lproj"):
+        for strings in glob(f"{escape(self.app_path)}/*.lproj/InfoPlist.strings"):
             try:
-                localized_plist = Plist(f"{lproj_dir}/InfoPlist.strings", throw=False)
-                if localized_plist.set_if_changed(name, "CFBundleName", "CFBundleDisplayName"):
-                    changed += 1
+                localized_plist = Plist(strings, throw=False)
+                if localized_plist.success:
+                    renamed = localized_plist.set_if_changed(name, "CFBundleName", "CFBundleDisplayName")
+                else:
+                    renamed = _rename_in_strings(strings, name)
             except Exception:
+                where = os.path.relpath(strings, self.app_path)
+                print(f"{WARN} Couldn't read {val(where)} → left unchanged")
                 continue
+
+            if renamed:
+                changed += 1
 
         if changed:
             noun = "entry" if changed == 1 else "entries"
@@ -149,7 +191,7 @@ class Plist:
             return
 
         changed = 0
-        for appex in glob(f"{self.app_path}/*/*.appex"):
+        for appex in glob(f"{escape(self.app_path)}/*/*.appex"):
             try:
                 ext_plist = Plist(f"{appex}/Info.plist", throw=False)
                 current = ext_plist["CFBundleIdentifier"]
@@ -163,6 +205,49 @@ class Plist:
         if changed:
             noun = "extension" if changed == 1 else "extensions"
             print(f"{OK} Changed bundle ID in {val(changed)} {noun}")
+
+        self._change_watch_bundle_ids(original, bundle_id)
+
+    def _change_watch_bundle_ids(self, original: str, bundle_id: str) -> None:
+        """
+        Keep embedded Watch apps tied to the renamed app.
+
+        A Watch app names its host, and its extension names the Watch app.
+        iOS expects all of those to match.
+        """
+        changed = 0
+        root = escape(self.app_path or "")
+
+        for folder in ("Watch", "com.apple.WatchPlaceholder"):
+            for pattern in ("*.app", "*.app/*/*.appex"):
+                for bundle in glob(f"{root}/{folder}/{pattern}"):
+                    plist = Plist(f"{bundle}/Info.plist", throw=False)
+                    if plist.success and plist.replace_ids(original, bundle_id):
+                        changed += 1
+
+        if changed:
+            noun = "Watch bundle" if changed == 1 else "Watch bundles"
+            print(f"{OK} Changed bundle ID in {val(changed)} {noun}")
+
+    def replace_ids(self, original: str, bundle_id: str) -> bool:
+        """Swap `original` for `bundle_id` in every key that names a bundle."""
+        extension = self.data.get("NSExtension")
+        attributes = extension.get("NSExtensionAttributes") if isinstance(extension, dict) else None
+        changed = False
+
+        for holder, key in (
+            (self.data, "CFBundleIdentifier"),
+            (self.data, "WKCompanionAppBundleIdentifier"),
+            (attributes, "WKAppBundleIdentifier"),
+        ):
+            current = holder.get(key) if isinstance(holder, dict) else None
+            if isinstance(current, str) and original in current:
+                holder[key] = current.replace(original, bundle_id)
+                changed = True
+
+        if changed:
+            self.save()
+        return changed
 
     def change_minimum_version(self, minimum: str) -> None:
         if self.set_if_changed(minimum, "MinimumOSVersion"):

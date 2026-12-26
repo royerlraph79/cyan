@@ -24,6 +24,8 @@ run `cyan --help` or `cgen --help` for the full list. every option now has a lon
 ### injecting and packaging
 
 - a tweak that's already linked isn't linked a second time, so you can run cyan again on an IPA it already patched
+- a tweak you update stays where the app already loads it from, even if you add or drop `-p`
+- two `-f` items with the same name are an error, and so is an `-x` that can't be applied
 - giving an option that takes a value twice is an error, instead of the last one silently winning
 - the new IPA is built next to the output and swapped in at the end, so a failed run keeps the old file
 - temporary entitlements files no longer end up inside the app
@@ -38,8 +40,9 @@ run `cyan --help` or `cgen --help` for the full list. every option now has a lon
 
 ### if you're coming from the original
 
-- `.cyan` files made by the original `cgen` need to be made again with this one, because the setting names changed
-- without `-o`, the input file is overwritten without asking first
+- `.cyan` files made by the original `cgen` still work
+- a `.cyan` file can only set the options `cgen` writes, anything else in it is refused
+- without `-o`, cyan asks before overwriting the input file. pass `--overwrite` to skip the question, like in scripts
 
 ## features
 
